@@ -20,8 +20,8 @@ PIN_CS = 17
 PIN_DC = 20
 PIN_RST = 21
 PIN_BL = 22
-DISPLAY_WIDTH = 240
-DISPLAY_HEIGHT = 320
+DISPLAY_WIDTH = 320
+DISPLAY_HEIGHT = 240
 
 # --- RTT.io (Realtime Trains) API (lesson 5) ---
 # From https://api-portal.rtt.io. This is a long-life REFRESH token, not

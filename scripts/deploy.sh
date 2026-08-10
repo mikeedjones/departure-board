@@ -18,13 +18,14 @@ fi
 
 echo "Creating device directories..."
 mpremote mkdir :lib >/dev/null 2>&1 || true
+mpremote mkdir :lib/fonts >/dev/null 2>&1 || true
 
 echo "Copying firmware to device..."
 while IFS= read -r -d '' file; do
   rel="${file#firmware/}"
   echo "  $rel"
   mpremote cp "$file" ":$rel"
-done < <(find firmware -type f -print0)
+done < <(find firmware -type f -not -path '*/__pycache__/*' -print0)
 
 echo "Soft-resetting device..."
 mpremote reset

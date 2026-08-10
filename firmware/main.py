@@ -1,12 +1,12 @@
-import time
 import gc
-
-import network
-import urequests
-from machine import Pin, SPI
+import time
 
 import config
+import network
+import urequests
 from lib.ili9341 import Display, color565
+from lib.xglcd_font import XglcdFont
+from machine import SPI, Pin
 
 # CYW43 wireless-chip link status codes.
 # Source: "Connecting to the Internet with Raspberry Pi Pico W-series"
@@ -27,10 +27,18 @@ WHITE = color565(255, 255, 255)
 YELLOW = color565(255, 255, 0)
 AMBER = color565(255, 180, 0)
 RED = color565(255, 60, 60)
+GREEN = color565(0, 200, 84)
 
 POLL_SECONDS = 60
-ROW_HEIGHT = 24
-MAX_ROWS = 6
+ROW_HEIGHT = 40
+SECOND_LINE_OFFSET = 26
+MAX_ROWS = 5
+
+# Both .c files are X-GLCD format (plain text, despite the extension —
+# XglcdFont opens them with the built-in `open()`), vendored alongside
+# xglcd_font.py. See lib/LICENSE-ili9341.txt.
+DEPARTURE_FONT = XglcdFont("lib/fonts/Unispace12x24.c", 12, 24)
+CALLING_POINTS_FONT = XglcdFont("lib/fonts/ArcadePix9x11.c", 9, 11)
 
 # RTT.io access tokens are valid ~20 minutes (see /api/get_access_token).
 # The Pico has no synced wall clock to compare against the server's
@@ -94,9 +102,9 @@ def normalize_service(service):
       temporalData.departure.scheduleAdvertised -> scheduled
       temporalData.departure.realtimeActual/realtimeForecast -> estimated
       temporalData.departure.isCancelled -> is_cancelled
-      locationMetadata.platform.actual/planned -> platform
       destination[].location.description -> destination_name
       scheduleMetadata.operator.name -> operator_name
+      scheduleMetadata.uniqueIdentity -> unique_identity (for fetch_calling_points)
     """
     departure = service.get("temporalData", {}).get("departure") or {}
     scheduled = departure.get("scheduleAdvertised")
@@ -106,26 +114,20 @@ def normalize_service(service):
         or scheduled
     )
 
-    platform_block = service.get("locationMetadata", {}).get("platform") or {}
-    # Real boards say "TBC" rather than leaving it blank — RTT.io only
-    # reports a platform once it's confirmed, which for anything more
-    # than a few minutes out is often "not yet".
-    platform = platform_block.get("actual") or platform_block.get("planned") or "TBC"
-
     destinations = service.get("destination") or []
     destination_name = " & ".join(
         d["location"]["description"] for d in destinations
     ) or "unknown"
 
-    operator_name = service.get("scheduleMetadata", {}).get("operator", {}).get("name", "?")
+    schedule_metadata = service.get("scheduleMetadata", {})
 
     return {
         "scheduled": hhmm(scheduled),
         "estimated": hhmm(estimated),
         "is_cancelled": bool(departure.get("isCancelled")),
-        "platform": platform,
         "destination_name": destination_name,
-        "operator_name": operator_name,
+        "operator_name": schedule_metadata.get("operator", {}).get("name", "?"),
+        "unique_identity": schedule_metadata.get("uniqueIdentity"),
     }
 
 
@@ -180,18 +182,82 @@ def query_departures(access_token):
         response.close()
 
 
+def fetch_calling_points(access_token, unique_identity):
+    """Returns the descriptions of the next few stations this service
+    calls at after STATION_CRS, straight from /rtt/service's full per-stop
+    journey — showing the real route rather than trying to infer it from
+    just the advertised origin/destination (which, for a service that
+    starts and ends at the same place, e.g. a Kingston/Hounslow loop
+    working back to Waterloo, doesn't say which leg of the loop this is).
+    """
+    if not unique_identity:
+        return []
+
+    url = f"https://{config.RTT_IO_HOST}/rtt/service?uniqueIdentity={unique_identity}"
+    headers = {"Authorization": "Bearer " + access_token}
+
+    response = urequests.get(url, headers=headers)
+    try:
+        if response.status_code != 200:
+            return []
+        locations = response.json().get("service", {}).get("locations") or []
+    finally:
+        response.close()
+
+    here = None
+    for i, loc in enumerate(locations):
+        if config.STATION_CRS in (loc["location"].get("shortCodes") or []):
+            here = i
+            break
+    if here is None:
+        return []
+
+    return [loc["location"]["description"] for loc in locations[here + 1 : here + 4]]
+
+
 def fetch_departures():
     departures, status = query_departures(get_access_token())
     if status == 401:
         departures, status = query_departures(get_access_token(force=True))
     if status not in (200, 204):
         raise RuntimeError(f"RTT.io returned {status}")
+
+    access_token = get_access_token()
+    for dep in departures[:MAX_ROWS]:
+        try:
+            dep["calling_points"] = fetch_calling_points(
+                access_token, dep["unique_identity"]
+            )
+        except Exception as e:
+            print("calling points fetch failed:", e)
+            dep["calling_points"] = []
+
     return departures
+
+
+def draw_text_with_highlight(
+    display, x, y, text, font, colour, highlight_targets, highlight_colour
+):
+    """Like display.draw_text, but any occurrence of `highlight` within
+    `text` is drawn in `highlight_colour` instead of `colour`.
+    """
+    for highlight in highlight_targets:
+        while text:
+            idx = text.find(highlight)
+            if idx == -1:
+                display.draw_text(x, y, text, font, colour)
+                return
+            before = text[:idx]
+            if before:
+                display.draw_text(x, y, before, font, colour)
+                x += font.measure_text(before)
+            display.draw_text(x, y, highlight, font, highlight_colour)
+            x += font.measure_text(highlight)
+            text = text[idx + len(highlight) :]
 
 
 def render(display, departures, error=None):
     display.clear(BLACK)
-    display.draw_text8x8(8, 6, f"{config.STATION_CRS} departures", YELLOW)
 
     if error:
         display.draw_text8x8(8, 40, "poll failed:", RED)
@@ -202,16 +268,28 @@ def render(display, departures, error=None):
         display.draw_text8x8(8, 40, "no services found", WHITE)
         return
 
-    y = 32
+    y = 24
     for dep in departures[:MAX_ROWS]:
         colour = RED if dep["is_cancelled"] else WHITE
-        line = f"{dep['scheduled']} {dep['destination_name'][:15]:<15} P {dep['platform']}"
-        display.draw_text8x8(8, y, line, colour)
+        line = f"{dep['scheduled']} {dep['destination_name'][:20]}"
+        display.draw_text(8, y, line, DEPARTURE_FONT, colour)
 
         if dep["is_cancelled"]:
-            display.draw_text8x8(16, y + 10, "cancelled", RED)
-        elif dep["estimated"] != dep["scheduled"]:
-            display.draw_text8x8(16, y + 10, f"exp {dep['estimated']}", AMBER)
+            display.draw_text(
+                16, y + SECOND_LINE_OFFSET, "cancelled", CALLING_POINTS_FONT, RED
+            )
+        else:
+            calling_at = ", ".join(dep["calling_points"]) or "no more calls"
+            draw_text_with_highlight(
+                display,
+                16,
+                y + SECOND_LINE_OFFSET,
+                calling_at[:38],
+                CALLING_POINTS_FONT,
+                WHITE,
+                config.STATIONS_TO_HIGHLIGHT,
+                GREEN,
+            )
 
         y += ROW_HEIGHT
 
@@ -233,6 +311,10 @@ def build_display():
         rst=Pin(config.PIN_RST),
         width=config.DISPLAY_WIDTH,
         height=config.DISPLAY_HEIGHT,
+        # ili9341.py's rotation increases clockwise (0/90/180/270), so 270
+        # is the 90-degree anti-clockwise turn from the unrotated portrait
+        # wiring — landscape, hence the swapped width/height in config.
+        rotation=270,
     )
 
 

@@ -232,3 +232,4 @@ __marimo__/
 
 # Scratchpad for experimentation
 scratch/
+firmware/lib/__pycache__/
