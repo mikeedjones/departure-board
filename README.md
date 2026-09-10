@@ -4,6 +4,8 @@ A Raspberry Pi Pico 2 W (RP2350) driving an ILI9341 SPI TFT screen as a live
 UK rail departure board, polling [RTT.io (Realtime Trains)](https://api-portal.rtt.io)
 for departures from a station of your choice.
 
+<img width="571" height="366" alt="image" src="https://github.com/user-attachments/assets/7900560a-7587-4472-9ce0-869f97f2acb1" />
+
 ## Parts list
 
 Any part matching the spec below works. I bought mine from [The Pi Hut](https://thepihut.com) in the UK. Wiring is write-only SPI (no MISO connection to the display).
